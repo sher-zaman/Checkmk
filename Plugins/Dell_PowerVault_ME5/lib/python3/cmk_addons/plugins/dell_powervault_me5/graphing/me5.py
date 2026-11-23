@@ -37,14 +37,6 @@ _FARAD = Unit(DecimalNotation("F"))
 _OHM = Unit(DecimalNotation("Ohm"))
 _VOLT = Unit(DecimalNotation("V"))
 
-# --------------------------------------------------------------------- fans
-metric_dell_me5_fan_speed = Metric(
-    name="fan_speed",
-    title=Title("Fan speed"),
-    unit=_RPM,
-    color=Color.BLUE,
-)
-
 # ---------------------------------------------------------- unwritable cache
 metric_dell_me5_unwritable_cache_percent = Metric(
     name="dell_me5_unwritable_cache_percent",
