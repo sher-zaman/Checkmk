@@ -6,7 +6,12 @@
 ###############################################################################
 # dell_powervault_me5 - Health, capacity, performance and hardware checks
 ###############################################################################
-# Author: Sher Zaman (sher_zaman@outlook.com), FirmaTrust
+# Author:   Sher Zaman
+# Company:  FirmaTRUST | Managed IT and Cybersecurity
+# Email:    sher[at]sherz[dot]dev
+# Website:  https://sherz.dev
+# LinkedIn: https://www.linkedin.com/in/sher-zaman-95b008114/
+# Repo:     https://github.com/sher-zaman/Checkmk
 ###############################################################################
 #
 # Consumes the JSON sections produced by agent_dell_powervault_me5 and turns

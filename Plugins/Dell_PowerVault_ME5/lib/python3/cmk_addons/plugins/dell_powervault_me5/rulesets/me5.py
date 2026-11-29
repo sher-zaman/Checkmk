@@ -6,7 +6,12 @@
 ###############################################################################
 # dell_powervault_me5 - Ruleset definitions
 ###############################################################################
-# Author: Sher Zaman (sher_zaman@outlook.com), FirmaTrust
+# Author:   Sher Zaman
+# Company:  FirmaTRUST | Managed IT and Cybersecurity
+# Email:    sher[at]sherz[dot]dev
+# Website:  https://sherz.dev
+# LinkedIn: https://www.linkedin.com/in/sher-zaman-95b008114/
+# Repo:     https://github.com/sher-zaman/Checkmk
 ###############################################################################
 #
 # Pool capacity and sensor temperature deliberately have no ruleset here: the

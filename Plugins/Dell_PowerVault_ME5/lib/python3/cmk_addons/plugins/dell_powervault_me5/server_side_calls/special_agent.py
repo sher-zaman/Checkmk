@@ -6,24 +6,32 @@
 ###############################################################################
 # dell_powervault_me5 - Server side call for the special agent
 ###############################################################################
-# Author: Sher Zaman (sher_zaman@outlook.com), FirmaTrust
+# Author:   Sher Zaman
+# Company:  FirmaTRUST | Managed IT and Cybersecurity
+# Email:    sher[at]sherz[dot]dev
+# Website:  https://sherz.dev
+# LinkedIn: https://www.linkedin.com/in/sher-zaman-95b008114/
+# Repo:     https://github.com/sher-zaman/Checkmk
 ###############################################################################
 from cmk.server_side_calls.v1 import (
     noop_parser,
+    Secret,
     SpecialAgentCommand,
     SpecialAgentConfig,
 )
 
 
 def _agent_arguments(params, host_config):
-    args = [
+    args: list[str | Secret] = [
         "--host", host_config.primary_ip_config.address,
         "--user", params["user"],
-        # .unsafe() substitutes the real password into the argument so the
-        # agent can compute the SHA-256 login hash. Passing the Secret object
-        # itself would hand the agent a masked password-store reference.
-        "--password", params["password"].unsafe(),
     ]
+
+    # The bare Secret is passed rather than Secret.unsafe(). Checkmk replaces it
+    # with a password store reference at the process level, so the plaintext
+    # credential never appears in argv or in the process table. The agent
+    # resolves that reference in its own memory via the password store.
+    args += ["--secret-id", params["password"]]
 
     timeout = params.get("timeout")
     if timeout is not None:

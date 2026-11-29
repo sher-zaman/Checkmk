@@ -86,22 +86,28 @@ Where an object's health and its performance data come from two different comman
 
 1. Upload the `.mkp` file via **Setup > Extension Packages** in Checkmk.
 2. Create a host for the array.
-3. Add a **Dell PowerVault ME5 storage** rule under **Setup > Agents > Other integrations**, pointing at the controller management IP with the monitor account (user and password).
+3. Add a **Dell PowerVault ME5 storage** rule under **Setup > Agents > Other integrations**, pointing at the controller management IP with the monitor account. The password is held in the password store and referenced by ID, so it never reaches the process argument list.
 4. Run a service discovery on the host.
 
 The self-signed controller certificate is accepted by default; enable TLS verification in the rule once a trusted certificate is installed on the array.
 
 ## Configuration
 
-Pool capacity uses the built-in Filesystem ruleset and temperature uses the built-in Temperature ruleset. Every other check has a dedicated ruleset, so all alert states and thresholds can be tuned per host or per item. Notable defaults:
+- **Dell PowerVault ME5 host port**: health state mapping and link status, plus optional levels on throughput, IOPS, response time and queue depth. A link status other than Up is Critical, so scope a rule to any intentionally uncabled ports and set that state to OK.
+- **Dell PowerVault ME5 disk**: health state mapping, SMART state, and the predictive error counters, which warn when a counter increases between checks. Non-media errors are reported but not alerted, since low non-zero values are normal.
+- **Dell PowerVault ME5 snapshots**: snapshot availability state, optional levels on newest snapshot age, and the schedule conditions. Age levels are off by default because schedules vary.
+- **Dell PowerVault ME5 schedule**: status, error and overdue states for schedules not tied to a volume. Overdue is OK by default, so arrays with abandoned schedules stay quiet.
+- **Dell PowerVault ME5 unwritable cache**: upper levels on unwritable cache, default 1% warning and critical, because any non-zero value means data at risk.
+- **Dell PowerVault ME5 system performance**: optional upper levels on array-wide IOPS, throughput and response time, all off by default.
+- **Dell PowerVault ME5 health alerts**: states for unresolved critical and warning alerts, default Critical and Warning.
+- **Dell PowerVault ME5 volume**: health state mapping, non-preferred owner state, and optional levels on thin fill, throughput, IOPS and cache hit ratios.
+- **Dell PowerVault ME5 enclosure**: health and status state mapping, plus optional upper levels on power draw.
+- **Dell PowerVault ME5 supercapacitor**: state when any pack sensor is not OK, plus optional lower levels on charge.
+- **Dell PowerVault ME5 system health**, **controller health**, **disk group**, **power supply**, **fan**, **sensor** and **connected host**: state overrides for each reported condition.
 
-- **Host port link down**: Critical. Scope a rule to any intentionally uncabled ports and set the state to OK.
-- **Temperature**: state follows the array's own sensor verdict; no numeric levels are applied unless you configure them.
-- **Disk predictive counters**: Warning when a counter increases between checks. Non-media errors are reported but not alerted, since low non-zero values are normal.
-- **Snapshot freshness**: off by default. Enable "upper levels on newest snapshot age" (for example 26h warning, 50h critical) to alert when snapshots stop being taken.
-- **Schedule overdue**: OK by default, so arrays with abandoned or unbound schedules stay quiet. Raise it to alert on a stalled active schedule.
-- **Unwritable cache**: any non-zero percentage raises by default.
-- **Performance levels**: all off by default. Throughput, IOPS, latency and cache hit ratios are graphed regardless.
+Pool capacity uses the built-in Filesystem ruleset and temperature uses the built-in Temperature ruleset, the latter applying to every temperature sensor service. Temperature state follows the array's own per-sensor verdict, so no numeric levels apply unless you set them.
+
+No ruleset configuration is required. Every check ships with working defaults, and all performance levels are off by default while still being graphed.
 
 ## Validated
 
@@ -109,6 +115,7 @@ Validated on the Dell PowerVault ME5024 in multiple production Checkmk environme
 
 ## Version history
 
+- **1.3.1**: adds Checkmk 2.5 support. The special agent now receives the password as a password store reference and resolves it in its own memory, so the credential no longer appears in the process argument list. No rule change is needed on upgrade. Also removes a duplicate fan speed metric definition that collided with the built-in Checkmk metric of the same name and could abort an update; fan speed graphing and history are unaffected.
 - **1.2.2**: fixes a false warning on the system health service where a healthy partner management controller was reported as not operational.
 - **1.2.0**: adds system performance, health alerts, enclosure and supercapacitor checks; snapshot schedules are reported inside each volume's snapshot service, with a separate service only for schedules not tied to a volume; adds volume and disk performance with cache hit ratios and predictive error counters; snapshots now use the array's snapshot objects for accurate timestamps; temperature state now follows the array's own sensor verdict instead of fixed default levels. Service naming improved for temperature sensors, fans, power supplies, connected hosts, controller firmware and system health, so upgrading rediscovers those services under their new names.
 - **1.1.0**: adds host port I/O monitoring (throughput, IOPS, average/read/write response time and queue depth) integrated into the host port service, with optional levels in the host port ruleset.

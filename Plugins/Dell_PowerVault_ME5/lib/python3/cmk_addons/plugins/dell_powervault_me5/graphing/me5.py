@@ -6,7 +6,12 @@
 ###############################################################################
 # dell_powervault_me5 - Graphing definitions
 ###############################################################################
-# Author: Sher Zaman (sher_zaman@outlook.com), FirmaTrust
+# Author:   Sher Zaman
+# Company:  FirmaTRUST | Managed IT and Cybersecurity
+# Email:    sher[at]sherz[dot]dev
+# Website:  https://sherz.dev
+# LinkedIn: https://www.linkedin.com/in/sher-zaman-95b008114/
+# Repo:     https://github.com/sher-zaman/Checkmk
 ###############################################################################
 #
 # Pool capacity (fs_used / fs_size) and sensor temperature (temp) reuse
@@ -26,7 +31,6 @@ from cmk.graphing.v1.metrics import (
 from cmk.graphing.v1.perfometers import Closed, FocusRange, Perfometer
 
 _PERCENT = Unit(DecimalNotation("%"))
-_RPM = Unit(DecimalNotation("RPM"))
 _BYTES = Unit(IECNotation("B"))
 _BYTES_PER_SEC = Unit(IECNotation("B/s"))
 _IOPS = Unit(DecimalNotation("IO/s"))
@@ -37,13 +41,10 @@ _FARAD = Unit(DecimalNotation("F"))
 _OHM = Unit(DecimalNotation("Ohm"))
 _VOLT = Unit(DecimalNotation("V"))
 
-# --------------------------------------------------------------------- fans
-metric_dell_me5_fan_speed = Metric(
-    name="fan_speed",
-    title=Title("Fan speed"),
-    unit=_RPM,
-    color=Color.BLUE,
-)
+# Fan speed deliberately has no definition here: the check emits the built-in
+# "fan_speed" metric name, so Checkmk's own metric, graph and perfometer apply.
+# Defining it again collides with the built-in definition and is rejected
+# during the graphing plugin verification step of an update.
 
 # ---------------------------------------------------------- unwritable cache
 metric_dell_me5_unwritable_cache_percent = Metric(
@@ -557,12 +558,6 @@ graph_dell_me5_supercapacitor = Graph(
 # ===========================================================================
 # Perfometers
 # ===========================================================================
-
-perfometer_dell_me5_fan_speed = Perfometer(
-    name="fan_speed",
-    focus_range=FocusRange(Closed(0), Closed(12000)),
-    segments=["fan_speed"],
-)
 
 perfometer_dell_me5_ssd_life_left = Perfometer(
     name="dell_me5_ssd_life_left_percent",
