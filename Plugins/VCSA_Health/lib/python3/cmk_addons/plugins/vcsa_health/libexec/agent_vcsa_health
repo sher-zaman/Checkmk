@@ -43,24 +43,23 @@ import urllib3
 # invoked by the Checkmk core but not when it is run by hand. Manual runs use
 # --password or stdin instead.
 #
-# Two resolve paths are supported. Checkmk 2.5 and later expose a dedicated
-# password store API; earlier versions expose the same on-disk store through an
-# internal module. The newer API is preferred where present, and the older one
-# is the fallback, so the agent keeps working across the whole supported range
-# and does not depend on either module alone.
-_PWSTORE_API = None
+# Both password store modules are imported independently rather than one being
+# conditional on the other. Checkmk 2.5 ships the newer module, so making the
+# older one an ImportError fallback would leave it unavailable on exactly the
+# version where it is still needed if the newer module does not expose a
+# recognised lookup helper.
+_pwstore_v1 = None
+_pwstore_legacy = None
 
-try:  # Checkmk 2.5+ dedicated API
+try:  # Checkmk 2.5 and later
     from cmk.password_store import v1_unstable as _pwstore_v1
-
-    _PWSTORE_API = "v1"
 except ImportError:  # pragma: no cover - depends on execution environment
-    try:  # Checkmk 2.3 and 2.4, and 2.5 as a fallback
-        from cmk.utils import password_store as _pwstore_legacy
+    _pwstore_v1 = None
 
-        _PWSTORE_API = "legacy"
-    except ImportError:  # pragma: no cover
-        _PWSTORE_API = None
+try:  # Checkmk 2.3 and 2.4, and 2.5 where the newer module is unusable
+    from cmk.utils import password_store as _pwstore_legacy
+except ImportError:  # pragma: no cover - depends on execution environment
+    _pwstore_legacy = None
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -140,41 +139,84 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
+def _try_pwstore_module(module, store_file, secret_id):
+    """Attempt a password lookup against one password store module.
+
+    Returns the resolved password, or None if this module offers no usable
+    lookup. A helper that exists but takes a different signature is skipped
+    rather than treated as fatal, so an unexpected API shape falls through to
+    the other module instead of failing the whole run.
+    """
+    if module is None:
+        return None
+
+    candidates = (
+        "lookup",
+        "resolve",
+        "reveal",
+        "get_password",
+        "password",
+        "lookup_secret",
+        "resolve_secret",
+        "fetch",
+        "load",
+    )
+    for attr in candidates:
+        func = getattr(module, attr, None)
+        if not callable(func):
+            continue
+        for args in ((Path(store_file), secret_id), (secret_id,), (store_file, secret_id)):
+            try:
+                result = func(*args)
+            except TypeError:
+                continue  # wrong signature, try the next shape or helper
+            except Exception:  # pylint: disable=broad-except
+                continue  # this helper cannot serve the lookup, try another
+            if result is None:
+                continue
+            # Some variants return a wrapper exposing .reveal()
+            revealer = getattr(result, "reveal", None)
+            resolved = revealer() if callable(revealer) else result
+            if isinstance(resolved, str) and resolved:
+                return resolved
+    return None
+
+
 def _resolve_from_store(reference):
     """Resolve a "<id>:<store file>" reference into the real password.
 
-    Tries the Checkmk 2.5+ API first and the older internal module second. The
-    resolved value is returned to the caller and held only in this process's
-    memory; it is never logged, printed, or written to disk.
+    The newer password store module is tried first and the older one second.
+    Both are attempted independently: on Checkmk 2.5 the newer module imports
+    successfully but may not expose a lookup helper this agent recognises, in
+    which case the older module still resolves the reference correctly. The
+    resolved value is held only in this process's memory; it is never logged,
+    printed, or written to disk.
     """
     if ":" not in reference:
         sys.stderr.write("Malformed --secret-id, expected <id>:<store file>\n")
         sys.exit(1)
     secret_id, store_file = reference.split(":", 1)
 
-    if _PWSTORE_API == "v1":
-        # The 2.5+ API exposes the lookup under one of a small number of names
-        # depending on build, so the available one is used rather than assuming.
-        for attr in ("lookup", "resolve", "reveal"):
-            func = getattr(_pwstore_v1, attr, None)
-            if callable(func):
-                result = func(Path(store_file), secret_id)
-                # Some variants return a wrapper exposing .reveal()
-                revealer = getattr(result, "reveal", None)
-                return revealer() if callable(revealer) else result
-        sys.stderr.write(
-            "Checkmk's password store API is present but exposes no known "
-            "lookup function. Use --password for manual runs.\n"
-        )
-        sys.exit(1)
+    for module in (_pwstore_v1, _pwstore_legacy):
+        resolved = _try_pwstore_module(module, store_file, secret_id)
+        if resolved is not None:
+            return resolved
 
-    if _PWSTORE_API == "legacy":
-        return _pwstore_legacy.lookup(Path(store_file), secret_id)
-
+    # Neither module could serve the lookup. Report what each one actually
+    # exposes so the cause is visible rather than requiring another round of
+    # guessing at helper names.
     sys.stderr.write(
-        "Cannot resolve --secret-id: Checkmk's password store is not "
-        "importable. Use --password for manual runs.\n"
+        "Could not resolve the password store reference. No usable lookup "
+        "function was found in either password store module.\n"
     )
+    for label, module in (("cmk.password_store.v1_unstable", _pwstore_v1),
+                          ("cmk.utils.password_store", _pwstore_legacy)):
+        if module is None:
+            sys.stderr.write("  %s: not importable\n" % label)
+        else:
+            names = sorted(a for a in dir(module) if not a.startswith("_"))
+            sys.stderr.write("  %s exposes: %s\n" % (label, ", ".join(names)))
+    sys.stderr.write("Use --password for manual runs.\n")
     sys.exit(1)
 
 
