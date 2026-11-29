@@ -1,0 +1,19 @@
+title: Jamf Pro: Connection
+agents: jamf_pro
+catalog: app/jamf
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Confirms that the special agent reached the Jamf Pro API and authenticated,
+ and reports the Jamf Pro version.
+
+ The service also reports whether Automated Device Enrollment and volume
+ purchasing are configured on the tenant, which distinguishes a tenant that
+ has no tokens from one whose tokens could not be read.
+
+ Any Jamf Pro notification that this plugin does not monitor is listed in the
+ service details without affecting the state, so a notification type added or
+ renamed by Jamf remains visible rather than being silently dropped.
+
+discovery:
+ One service is created per Jamf Pro tenant.

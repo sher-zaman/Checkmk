@@ -1,0 +1,27 @@
+title: Jamf Pro: Automated Device Enrollment Token
+agents: jamf_pro
+catalog: app/jamf
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Monitors the remaining lifetime of each Automated Device Enrollment (ADE)
+ token in a Jamf Pro tenant. The token is issued by Apple Business Manager
+ and renews yearly. When it lapses, devices can no longer be enrolled
+ automatically.
+
+ Jamf Pro reports the expiry as a date without a time, so the check treats it
+ as the end of that day in UTC. Expiry dates are therefore accurate to within
+ one day.
+
+ Alongside the countdown, the check reports Jamf's own notifications for this
+ instance, covering an expiring or expired token and unaccepted Apple Business
+ Manager terms. Unaccepted terms block enrollment even while the token is
+ valid. These notifications are raised and cleared by Jamf Pro on its own
+ schedule, so one can persist for a period after the underlying issue is
+ resolved.
+
+item:
+ The name of the enrollment instance as configured in Jamf Pro.
+
+discovery:
+ One service is created for each Automated Device Enrollment instance.

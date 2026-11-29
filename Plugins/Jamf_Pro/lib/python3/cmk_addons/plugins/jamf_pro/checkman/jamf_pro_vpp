@@ -1,0 +1,27 @@
+title: Jamf Pro: Volume Purchasing Content Token
+agents: jamf_pro
+catalog: app/jamf
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Monitors the remaining lifetime of each Volume Purchasing (Apps and Books)
+ content token in a Jamf Pro tenant. The token is issued by Apple Business
+ Manager and renews yearly. When it lapses, app licences can no longer be
+ assigned or reclaimed.
+
+ Jamf Pro reports the expiry as a full timestamp in UTC, so the countdown is
+ exact.
+
+ Alongside the countdown, the check reports Jamf's own notifications for this
+ location, covering an expiring, expired or revoked token. A revoked token
+ stops working immediately regardless of its printed expiry date, which a date
+ check alone cannot detect.
+
+ The check also reports a client context mismatch, which means the token is in
+ use by another Jamf Pro instance, and the age of the last content sync.
+
+item:
+ The name of the volume purchasing location as configured in Jamf Pro.
+
+discovery:
+ One service is created for each volume purchasing location.

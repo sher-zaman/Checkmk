@@ -1,0 +1,25 @@
+title: Jamf Pro: APNs Push Certificate
+agents: jamf_pro
+catalog: app/jamf
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Reports the state of the MDM push certificate that Jamf Pro uses to reach
+ devices through the Apple Push Notification service. Without a valid
+ certificate, no MDM command reaches any managed device.
+
+ Jamf Pro provides no API endpoint that returns the push certificate's expiry
+ date, so this service has no countdown and no metric. It instead reports
+ Jamf's own notifications, which are raised roughly 30 days before expiry. An
+ OK state therefore means Jamf has not flagged the certificate, not that the
+ certificate has a long remaining lifetime. The exact date is visible in
+ Jamf Pro under Settings, Global, Push Certificates.
+
+ The service also covers a revoked certificate, an expired push proxy
+ certificate, and a failing connection to Apple's push service.
+
+ Because Jamf raises and clears these notifications on its own schedule, a
+ warning can persist for a period after the certificate has been renewed.
+
+discovery:
+ One service is created per Jamf Pro tenant.
