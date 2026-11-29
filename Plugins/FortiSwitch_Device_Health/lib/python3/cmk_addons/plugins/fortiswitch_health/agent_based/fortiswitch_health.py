@@ -7,6 +7,7 @@
 # fortiswitch_health - Device health monitoring for Fortinet FortiSwitch
 ###############################################################################
 # Author:   Sher Zaman
+# Company:  FirmaTRUST | Managed IT and Cybersecurity
 # Email:    sher[at]sherz[dot]dev
 # Website:  https://sherz.dev
 # LinkedIn: https://www.linkedin.com/in/sher-zaman-95b008114/
@@ -28,6 +29,8 @@
 #     by model name or entity friendly name (the 148F exposes its fan with
 #     no "Fan" entity label at all).
 #   - Fanless units (108F, 124G, 124E) discover no fan/PSU services.
+#   - Empty PSU slots report oper status 2 with a meaningless value of 1 and
+#     are not discovered; a discovered PSU later reporting oper 2 was removed.
 #   - entPhySensorOperStatus is unreliable for fans: FS-1024D reports
 #     status 2 (unavailable) on all fans while delivering live speed
 #     values, so status 2 with live speed maps to OK.
@@ -387,8 +390,14 @@ check_plugin_fortiswitch_temp = CheckPlugin(
 
 
 def discover_fortiswitch_psu(section: Mapping[str, Mapping[str, FSwitchSensor]]) -> Any:
-    for name in section.get("psu", {}):
-        yield Service(item=name)
+    # An empty PSU slot reports entPhySensorOperStatus 2 (unavailable) with a
+    # meaningless value of 1 ("OK"); the same slot shows "Not inserted" on the
+    # switch CLI. Empty slots are not discovered. Supplies that are present but
+    # failed or unpowered (oper 3) are still discovered, so a failure that
+    # already exists at discovery time is never hidden.
+    for name, sensor in section.get("psu", {}).items():
+        if sensor.oper_status != 2:
+            yield Service(item=name)
 
 
 def check_fortiswitch_psu(
@@ -398,20 +407,26 @@ def check_fortiswitch_psu(
     if sensor is None:
         return
 
-    # entPhySensorValue for PSU truthvalue: 1 = OK, 2 = Not OK.
-    # entPhySensorOperStatus 3 (nonoperational) is treated as failed too;
-    # verified on a live failed PSU which reported value=2 AND oper=3.
-    is_ok = sensor.value == 1 and sensor.oper_status != 3
+    # A discovered supply now reporting oper 2 was present at discovery time
+    # and is now reported as not inserted, i.e. it was removed. The value
+    # column is meaningless in this state, so oper is evaluated first.
+    if sensor.oper_status == 2:
+        yield Result(
+            state=State(params.get("state_not_installed", 2)),
+            summary="Status: not installed (removed)",
+        )
+        return
 
-    if is_ok:
+    # entPhySensorValue for PSU truthvalue: 1 = OK, 2 = Not OK.
+    # entPhySensorOperStatus 3 (nonoperational) is treated as failed too.
+    if sensor.value == 1 and sensor.oper_status != 3:
         yield Result(state=State.OK, summary="Status: OK")
         return
 
-    mapped = State(params.get("state_not_ok", 2))
     detail = "Status: not OK"
     if sensor.oper_status == 3:
         detail += " (sensor nonoperational)"
-    yield Result(state=mapped, summary=detail)
+    yield Result(state=State(params.get("state_not_ok", 2)), summary=detail)
 
 
 check_plugin_fortiswitch_psu = CheckPlugin(
@@ -420,7 +435,7 @@ check_plugin_fortiswitch_psu = CheckPlugin(
     service_name="PSU %s",
     discovery_function=discover_fortiswitch_psu,
     check_function=check_fortiswitch_psu,
-    check_default_parameters={"state_not_ok": 2},
+    check_default_parameters={"state_not_ok": 2, "state_not_installed": 2},
     check_ruleset_name="fortiswitch_psu",
 )
 

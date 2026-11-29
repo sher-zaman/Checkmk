@@ -10,9 +10,11 @@ description:
  class and firmware, so units without PSU sensors simply discover no
  PSU services.
 
- A PSU reporting "not OK" maps to CRIT by default. The state is
- configurable via the "FortiSwitch PSU state" ruleset, e.g. to
- downgrade a known-unplugged second PSU to WARN.
+ A PSU reporting "not OK" maps to CRIT by default. A discovered PSU
+ that is later reported as not installed has been removed and also maps
+ to CRIT by default. Both states are configurable via the "FortiSwitch
+ PSU state" ruleset, e.g. to downgrade a known-unplugged second PSU to
+ WARN.
 
 item:
  The power supply number, e.g. "1", giving service names such as
@@ -20,4 +22,7 @@ item:
  prefix removed.
 
 discovery:
- One service is created per discovered power supply sensor.
+ One service is created per installed power supply. Empty PSU slots
+ report their sensor as unavailable and are not discovered. A supply
+ that is present but failed or unpowered is still discovered, so a
+ failure that exists at discovery time is never hidden.

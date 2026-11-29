@@ -7,6 +7,7 @@
 # fortiswitch_health - Ruleset definitions
 ###############################################################################
 # Author:   Sher Zaman
+# Company:  FirmaTRUST | Managed IT and Cybersecurity
 # Email:    sher[at]sherz[dot]dev
 # Website:  https://sherz.dev
 # LinkedIn: https://www.linkedin.com/in/sher-zaman-95b008114/
@@ -103,16 +104,25 @@ def _parameter_form_psu() -> Dictionary:
     return Dictionary(
         title=Title("FortiSwitch PSU state"),
         help_text=Help(
-            "Monitoring state to assign when a FortiSwitch power supply "
-            "reports 'not OK'. Default is CRIT. Downgrade to WARN for units "
-            "with a known-unplugged second PSU instead of leaving the "
-            "service permanently acknowledged."
+            "Monitoring states for FortiSwitch power supplies. A supply "
+            "reporting 'not OK' is CRIT by default; downgrade to WARN for "
+            "units with a known-unplugged second PSU instead of leaving the "
+            "service permanently acknowledged. Empty PSU slots are not "
+            "discovered, so a discovered supply that is later reported as "
+            "not installed has been removed, which is also CRIT by default."
         ),
         elements={
             "state_not_ok": DictElement(
                 required=False,
                 parameter_form=ServiceState(
                     title=Title("State when PSU reports not OK"),
+                    prefill=DefaultValue(2),
+                ),
+            ),
+            "state_not_installed": DictElement(
+                required=False,
+                parameter_form=ServiceState(
+                    title=Title("State when a discovered PSU is reported as not installed"),
                     prefill=DefaultValue(2),
                 ),
             ),
