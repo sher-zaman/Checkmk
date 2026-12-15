@@ -19,6 +19,7 @@ Each extension is packaged as an MKP and ships with its unpacked source, so the 
 | [Infoblox_CSP](Plugins/Infoblox_CSP) | Infoblox Cloud Services Portal: DNS, DHCP, IPAM, security policy and service health | Special agent | 1.6.0 |
 | [DNS_Health](Plugins/DNS_Health) | Authoritative DNS record health and delegation, per domain | Special agent | 4.0.0 |
 | [Jamf_Pro](Plugins/Jamf_Pro) | Jamf Pro Apple credential expiry: ADE tokens, VPP tokens and the APNs push certificate | Special agent | 1.0.0 |
+| [CloudAlly](Plugins/CloudAlly) | CloudAlly cloud-to-cloud backup task status and account health | Special agent | 1.0.0 |
 
 Every extension folder contains its own README covering what it monitors, requirements, installation and configuration.
 
