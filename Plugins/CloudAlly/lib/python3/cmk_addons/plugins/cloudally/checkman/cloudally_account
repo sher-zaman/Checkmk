@@ -1,0 +1,20 @@
+title: CloudAlly Backup: Account
+agents: cloudally
+catalog: app/cloudally
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Confirms that the special agent reached the CloudAlly REST API and
+ authenticated, and reports the account status, the number of backup tasks and
+ the storage region.
+
+ The service is a warning when the account status is anything other than
+ active, and when any API request after sign-in failed. Failed requests are
+ named in the service details. A failed sign-in is reported by the Checkmk
+ agent service instead, because no data reaches this service in that case.
+
+ The task count distinguishes an account that has no backup tasks from one
+ whose tasks could not be read.
+
+discovery:
+ One service is created per CloudAlly account.

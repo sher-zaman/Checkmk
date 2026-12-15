@@ -1,0 +1,45 @@
+title: CloudAlly Backup: Backup Task
+agents: cloudally
+catalog: app/cloudally
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Monitors one backup task of a CloudAlly customer account. A task covers one
+ backup source, such as Google Workspace, Google Shared Drives, Microsoft 365,
+ SharePoint, OneDrive, Teams, Dropbox, Box or Salesforce. The check contains
+ no source-specific logic, so every source CloudAlly supports is monitored the
+ same way.
+
+ The main measure is the time since the last successful backup. A task backs
+ up several components, for example mail, calendar and documents, and
+ CloudAlly records a last backup time for each. The check uses the oldest of
+ them, so a single component that has stopped backing up is not hidden by the
+ others. When no levels are configured, the thresholds follow the backup
+ frequency set on the task: 26 and 50 hours for daily, 12 and 26 hours for
+ three times daily, 4 and 7 days for every three days, and 8 and 15 days for
+ weekly. CloudAlly does not state a timezone for these timestamps; they are
+ treated as UTC.
+
+ The same age levels are applied to each active entity in the task, such as a
+ mailbox, shared drive or site. Entities older than the warning level count as
+ stale and are named in the service details with their last backup and last
+ attempt times. Active entities that have never completed a backup, and backup
+ errors reported by CloudAlly, are reported with their own configurable
+ states. Paused entities are counted and listed without raising an alarm by
+ default, and archived entities, such as deleted users, are informational.
+
+ The task status is also evaluated. A paused task is a warning and a task that
+ is not active, archived, skipped or in use by another account is critical by
+ default.
+
+ The service graphs the time since the last backup, the stored data size, and
+ the number of active, paused, archived and stale entities.
+
+item:
+ The source name followed by the task's domain, for example
+ "Google Workspace example.com". Where the task has no domain, its name or
+ account is used. When two tasks would share an item, a short task ID is
+ appended to each.
+
+discovery:
+ One service is created for each backup task in the CloudAlly account.

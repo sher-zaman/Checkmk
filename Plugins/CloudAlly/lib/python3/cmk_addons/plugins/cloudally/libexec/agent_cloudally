@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""Checkmk special agent for CloudAlly Backup.
+
+Collects backup task, entity and account state from a CloudAlly customer
+account through the CloudAlly REST API (V2). Works for every backup source
+CloudAlly supports: the agent discovers whatever tasks the account holds and
+contains no source-specific logic.
+
+Author:   Sher Zaman
+Company:  FirmaTRUST | Managed IT and Cybersecurity
+Email:    sher[at]sherz[dot]dev
+Website:  https://sherz.dev
+LinkedIn: https://www.linkedin.com/in/sher-zaman-95b008114/
+Repo:     https://github.com/sher-zaman/Checkmk
+
+License: GPL-2.0-only
+"""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# The account password and the API client secret are passed as password-store
+# references rather than plain text, so neither credential appears in the
+# process table. Resolving a reference needs Checkmk's password store, which is
+# present when the agent is invoked by the Checkmk core but not when it is run
+# by hand. Manual runs use --password and --secret, or stdin for the password.
+#
+# Both resolve paths are imported here and neither is selected at import time.
+# Checkmk 2.5 and later ship a dedicated password store API, and earlier
+# versions expose the same on-disk store through an internal module. On some
+# builds the newer module imports cleanly but exposes no usable lookup, so
+# choosing a path on import alone makes the fallback unreachable. The resolver
+# below tries each candidate in turn and only gives up once every one has
+# failed.
+try:  # Checkmk 2.5+ dedicated API
+    from cmk.password_store import v1_unstable as _pwstore_v1
+except ImportError:  # pragma: no cover - depends on execution environment
+    _pwstore_v1 = None
+
+try:  # Checkmk 2.3 and 2.4, and 2.5 as a fallback
+    from cmk.utils import password_store as _pwstore_legacy
+except ImportError:  # pragma: no cover
+    _pwstore_legacy = None
+
+# Lookup callables, in the order they are tried. Names differ between builds.
+_PWSTORE_LOOKUP_NAMES = ("lookup", "resolve", "reveal", "lookup_secret", "get")
+
+DEFAULT_BASE_URL = "https://api.cloudally.com"
+AUTH_PATH = "/v2/auth"
+PAGE_SIZE = 100
+MAX_PAGES = 200  # safety stop: 20,000 rows per endpoint
+
+# Task and entity fields copied into the agent output. Everything else the API
+# returns is dropped so the section stays small and contains no billing data.
+TASK_FIELDS = (
+    "id", "source", "type", "status", "alias", "domain", "account",
+    "backupTaskFrequency", "lastBackupDates", "numOfEntities",
+    "numOfBilledEntities", "size", "region", "createDate", "multiEntitiesTask",
+)
+
+
+def _call_lookup(func, store_file, secret_id):
+    """Call a password store lookup, tolerating the two known signatures."""
+    try:
+        result = func(Path(store_file), secret_id)
+    except TypeError:
+        result = func(secret_id)
+    # Some variants return a wrapper exposing .reveal()
+    revealer = getattr(result, "reveal", None)
+    return revealer() if callable(revealer) else result
+
+
+def _resolve_from_store(reference, what):
+    """Resolve a "<id>:<store file>" reference into the real credential.
+
+    Every available path is tried in turn: the Checkmk 2.5+ API first, then the
+    older internal module. The resolved value is returned to the caller and held
+    only in this process's memory; it is never logged, printed, or written to
+    disk. If every path fails, the names each module does expose are reported so
+    the cause is visible rather than guessed at.
+    """
+    if ":" not in reference:
+        sys.stderr.write("Malformed %s reference, expected <id>:<store file>\n" % what)
+        sys.exit(1)
+    secret_id, store_file = reference.split(":", 1)
+
+    attempts = []
+    for label, module in (("cmk.password_store.v1_unstable", _pwstore_v1),
+                          ("cmk.utils.password_store", _pwstore_legacy)):
+        if module is None:
+            attempts.append("%s: not importable" % label)
+            continue
+
+        found = False
+        for name in _PWSTORE_LOOKUP_NAMES:
+            func = getattr(module, name, None)
+            if not callable(func):
+                continue
+            found = True
+            try:
+                value = _call_lookup(func, store_file, secret_id)
+            except Exception as exc:  # pylint: disable=broad-except
+                # Only the failure reason is reported, never the credential.
+                attempts.append("%s.%s raised %s: %s"
+                                % (label, name, type(exc).__name__, exc))
+                continue
+            if value:
+                return value
+            attempts.append("%s.%s returned nothing" % (label, name))
+
+        if not found:
+            public = [n for n in dir(module) if not n.startswith("_")]
+            attempts.append("%s exposes no known lookup, available names: %s"
+                            % (label, ", ".join(public) or "none"))
+
+    sys.stderr.write(
+        "Could not resolve the %s from the Checkmk password store. "
+        "Use the plain text option for manual runs.\n" % what
+    )
+    for line in attempts:
+        sys.stderr.write("  %s\n" % line)
+    sys.exit(1)
+
+
+def _resolve(plain, reference, what):
+    if plain is not None:
+        return plain
+    if reference:
+        try:
+            return _resolve_from_store(reference, what)
+        except SystemExit:
+            raise
+        except Exception as exc:  # pylint: disable=broad-except
+            # Only the failure reason is reported, never the credential.
+            sys.stderr.write("Failed to resolve %s from store: %s\n" % (what, exc))
+            sys.exit(1)
+    return None
+
+
+def resolve_credentials(args):
+    """Return (password, client_secret) from whichever sources were supplied.
+
+    Preference order for each: an explicit plain text option (manual runs),
+    then a password store reference (how the Checkmk core invokes this agent).
+    For manual runs the password can also be piped on stdin to keep it out of
+    shell history.
+    """
+    password = _resolve(args.password, args.password_id, "account password")
+    secret = _resolve(args.secret, args.secret_id, "API client secret")
+
+    if password is None and not sys.stdin.isatty():
+        piped = sys.stdin.read().strip()
+        if piped:
+            password = piped
+
+    if password is None:
+        sys.stderr.write("No account password supplied. Use --password, --password-id or stdin.\n")
+        sys.exit(1)
+    if secret is None:
+        sys.stderr.write("No API client secret supplied. Use --secret or --secret-id.\n")
+        sys.exit(1)
+    return password, secret
+
+
+class CloudAllyError(Exception):
+    pass
+
+
+class CloudAllyClient:
+    """Minimal read-only client for the CloudAlly V2 REST API.
+
+    Authentication posts the account email and password together with the API
+    client ID and secret. Every data request must carry the client ID and
+    secret headers in addition to the bearer token; a bearer token alone is
+    rejected with HTTP 403.
+    """
+
+    def __init__(self, base_url, email, password, client_id, client_secret, timeout):
+        self.base = base_url.rstrip("/")
+        self.email = email
+        self.password = password
+        self.client_headers = {"client-id": client_id, "client-secret": client_secret}
+        self.timeout = timeout
+        self.token = None
+
+    def _request(self, method, path, params=None, body=None, auth=True):
+        url = self.base + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        data = None
+        req = urllib.request.Request(url, method=method)
+        req.add_header("Accept", "application/json")
+        for key, value in self.client_headers.items():
+            req.add_header(key, value)
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            req.add_header("Content-Type", "application/json")
+        if auth:
+            req.add_header("Authorization", "Bearer " + self.token)
+        with urllib.request.urlopen(req, data=data, timeout=self.timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+        if not raw.strip():
+            return None
+        return json.loads(raw)
+
+    @staticmethod
+    def _error_text(exc):
+        """Short reason for a failed request, never including credentials."""
+        if isinstance(exc, urllib.error.HTTPError):
+            message = ""
+            try:
+                payload = json.loads(exc.read().decode("utf-8", "replace") or "{}")
+                if isinstance(payload, dict):
+                    message = payload.get("errorMessage") or payload.get("message") or ""
+            except Exception:  # pylint: disable=broad-except
+                pass
+            return "HTTP %s%s" % (exc.code, ", %s" % message if message else "")
+        if isinstance(exc, ValueError):
+            return "response was not valid JSON"
+        return str(exc)
+
+    def authenticate(self):
+        try:
+            payload = self._request(
+                "POST", AUTH_PATH,
+                body={"email": self.email, "password": self.password},
+                auth=False,
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            raise CloudAllyError("authentication failed: %s" % self._error_text(exc)) from exc
+        token = payload.get("accessToken") if isinstance(payload, dict) else None
+        if not token:
+            raise CloudAllyError("authentication succeeded but no access token was returned")
+        self.token = token
+
+    def get(self, path, params=None):
+        """GET a path. Returns (parsed JSON, None) or (None, error text)."""
+        try:
+            return self._request("GET", path, params=params), None
+        except Exception as exc:  # pylint: disable=broad-except
+            return None, "GET %s failed: %s" % (path, self._error_text(exc))
+
+    def get_paged(self, path):
+        """Collect every row of a paged list endpoint ({page, totalPages, data})."""
+        rows = []
+        page = 1
+        while page <= MAX_PAGES:
+            payload, error = self.get(path, {"page": page, "pageSize": PAGE_SIZE})
+            if error:
+                return rows, error
+            if not isinstance(payload, dict):
+                return rows, "GET %s returned an unexpected structure" % path
+            data = payload.get("data") or []
+            rows.extend(item for item in data if isinstance(item, dict))
+            total_pages = payload.get("totalPages")
+            if not data or not isinstance(total_pages, int) or page >= total_pages:
+                return rows, None
+            page += 1
+        return rows, "GET %s stopped after %d pages" % (path, MAX_PAGES)
+
+
+def _entity_record(entity):
+    return {
+        "id": entity.get("id"),
+        "entity": entity.get("entity"),
+        "fullName": entity.get("fullName"),
+        "status": entity.get("status"),
+        "lastBackupDates": entity.get("lastBackupDates") or {},
+    }
+
+
+def _status_record(row):
+    """Reduce one /v2/user/status row to what the checks use."""
+    problems = []
+    substates = {}
+    for item in row.get("backupStatus") or []:
+        if not isinstance(item, dict):
+            continue
+        sub = item.get("subSource") or ""
+        substates[sub] = item.get("status")
+        if item.get("error"):
+            problems.append({
+                "subSource": sub,
+                "error": item.get("error"),
+                "faq": item.get("errFAQLink") or "",
+            })
+    return {
+        "entityName": row.get("entityName"),
+        "lastBackupAttemptDate": row.get("lastBackupAttemptDate"),
+        "backupDuration": row.get("backupDuration"),
+        "errors": problems,
+        "subStatus": substates,
+    }
+
+
+def _merge_status(entities, status_rows):
+    """Attach status rows (errors, attempt dates) to task entities.
+
+    The status endpoint names an entity by entityName, while the task detail
+    endpoint carries both an entity identifier and a display name. Rows are
+    matched on either, case-insensitively. Rows that match no entity are kept
+    separately so their errors are still reported.
+    """
+    index = {}
+    for entity in entities:
+        for key in (entity.get("entity"), entity.get("fullName")):
+            if key:
+                index.setdefault(str(key).lower(), entity)
+    unmatched = []
+    for row in status_rows:
+        name = row.get("entityName")
+        target = index.get(str(name).lower()) if name else None
+        if target is None:
+            unmatched.append(row)
+            continue
+        target["attempt"] = row.get("lastBackupAttemptDate")
+        target["duration"] = row.get("backupDuration")
+        if row.get("errors"):
+            target["errors"] = row["errors"]
+        if row.get("subStatus"):
+            target["subStatus"] = row["subStatus"]
+    return unmatched
+
+
+def collect(client):
+    errors = []
+
+    account = {}
+    user, error = client.get("/v2/user")
+    if error:
+        errors.append(error)
+    elif isinstance(user, dict):
+        for key in ("name", "status", "region", "ms365EnterprisePlan", "gsuiteEnterprisePlan"):
+            account[key] = user.get(key)
+
+    tasks_raw, error = client.get_paged("/v2/backup-tasks")
+    if error:
+        errors.append(error)
+
+    status_rows, status_error = client.get_paged("/v2/user/status")
+    if status_error:
+        errors.append(status_error)
+    status_by_task = {}
+    for row in status_rows:
+        status_by_task.setdefault(str(row.get("taskId")), []).append(_status_record(row))
+
+    tasks = []
+    for raw in tasks_raw:
+        task_type = raw.get("type")
+        if task_type not in (None, "BACKUP"):
+            continue
+        task = {key: raw.get(key) for key in TASK_FIELDS}
+        task_id = str(raw.get("id") or "")
+
+        detail, error = client.get("/v2/backup-tasks/%s" % urllib.parse.quote(task_id, safe=""))
+        if error:
+            task["detail_error"] = error
+            task["entities"] = None
+        else:
+            entities = (detail or {}).get("entities")
+            if isinstance(entities, list):
+                task["entities"] = [_entity_record(e) for e in entities if isinstance(e, dict)]
+            else:
+                task["entities"] = None
+
+        rows = status_by_task.get(task_id, [])
+        if task["entities"] is not None:
+            unmatched = _merge_status(task["entities"], rows)
+        else:
+            unmatched = rows
+        task["unmatched_errors"] = [
+            {"entityName": r.get("entityName"), "errors": r["errors"]}
+            for r in unmatched if r.get("errors")
+        ]
+        if status_error:
+            task["status_error"] = status_error
+        tasks.append(task)
+
+    account["task_count"] = len(tasks)
+    account["errors"] = errors
+    account["collected_at"] = int(time.time())
+    return account, tasks
+
+
+def emit(name, data):
+    print("<<<%s:sep(0)>>>" % name)
+    print(json.dumps(data, separators=(",", ":")))
+
+
+def main():
+    parser = argparse.ArgumentParser("agent_cloudally")
+    parser.add_argument("--email", required=True, help="CloudAlly account email")
+    parser.add_argument("--client-id", required=True, help="REST API key client ID")
+    parser.add_argument(
+        "--password",
+        help="Account password in plain text. Intended for manual runs only; "
+        "the Checkmk core uses --password-id instead.",
+    )
+    parser.add_argument(
+        "--password-id",
+        help="Password store reference for the account password, <id>:<store file>.",
+    )
+    parser.add_argument(
+        "--secret",
+        help="REST API client secret in plain text. Intended for manual runs only; "
+        "the Checkmk core uses --secret-id instead.",
+    )
+    parser.add_argument(
+        "--secret-id",
+        help="Password store reference for the client secret, <id>:<store file>.",
+    )
+    parser.add_argument("--timeout", type=int, default=30, help="Per-request timeout")
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    password, secret = resolve_credentials(args)
+    client = CloudAllyClient(
+        base_url=args.base_url,
+        email=args.email,
+        password=password,
+        client_id=args.client_id,
+        client_secret=secret,
+        timeout=args.timeout,
+    )
+
+    try:
+        client.authenticate()
+    except CloudAllyError as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 1
+
+    account, tasks = collect(client)
+    emit("cloudally_account", account)
+    emit("cloudally_tasks", tasks)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
