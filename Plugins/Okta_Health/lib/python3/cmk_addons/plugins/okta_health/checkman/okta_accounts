@@ -1,0 +1,19 @@
+title: Okta: Account Status
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Shows how many accounts are locked out, suspended, have an expired password or
+ are in recovery right now. The details name the accounts.
+
+ Locked out accounts are WARN at 1 and CRIT at 2. The others are only counted.
+ Each status has its own levels in the rule.
+
+ Locked out accounts are read every 5 minutes and the others every hour. Both
+ times can be changed in the agent rule.
+
+ Okta has no count function for users, so accounts are read page by page up to
+ the page cap of the agent rule. If the cap is reached the service says so.
+discovery:
+ One service per tenant.

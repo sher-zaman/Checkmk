@@ -1,0 +1,16 @@
+title: Okta: Tenant Posture
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Reports configuration that drifts silently rather than failing loudly: the
+ org status, the ThreatInsight action setting (none, audit or block), whether
+ Okta Support currently holds access to the tenant and when that access
+ expires, and the behaviour detection rules configured.
+
+ An expected ThreatInsight action can be set by rule, in which case any
+ deviation is reported. Active Okta Support access is reported as WARN by
+ default, since it is frequently left enabled after a support case closes.
+discovery:
+ One service per tenant.

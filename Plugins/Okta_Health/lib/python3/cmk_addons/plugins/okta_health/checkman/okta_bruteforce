@@ -1,0 +1,29 @@
+title: Okta: Brute Force Indicators
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Analyses failed sign-ins over a short window and evaluates two attack
+ signatures separately. Events that belong to the same attempt are counted
+ once.
+
+ A targeted brute force concentrates many failures on one or two accounts. A
+ password spray fans a small number of failures across many accounts, usually
+ from a single source address. A total failure count alone cannot tell these
+ apart, and alerting on the total produces a false alarm on any tenant holding
+ a service account with a stale password.
+
+ The check reports the total failures, the number of distinct accounts and the
+ number of distinct source addresses as metrics, then evaluates the highest
+ failure count against a single account and the number of distinct accounts
+ attacked from a single address against their own levels.
+
+ The analysis window is short by default. A long window both delays detection
+ and increases the number of events read each time.
+
+ This check is a volume heuristic. Where the tenant is licensed for it, the
+ ThreatInsight and identity risk detection services carry Okta's own verdict
+ and should be treated as the stronger signal.
+discovery:
+ One service per tenant.

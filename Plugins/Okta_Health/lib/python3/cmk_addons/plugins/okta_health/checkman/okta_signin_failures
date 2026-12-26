@@ -1,0 +1,14 @@
+title: Okta: Sign-in Failures
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Counts failed second factors and failed application sign-ins, each with its
+ own graph line and rule setting. Both are WARN from 20 in the lookback window. The
+ details list the latest events with time, account, address and application.
+
+ Wrong passwords are not counted as MFA failures. They are covered by the brute
+ force service.
+discovery:
+ One service per tenant.

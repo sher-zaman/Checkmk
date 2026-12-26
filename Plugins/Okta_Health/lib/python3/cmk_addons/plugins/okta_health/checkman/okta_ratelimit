@@ -1,0 +1,14 @@
+title: Okta: API Rate Limits
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Shows the number of API calls Checkmk made in the last hour and the lowest
+ budget left on any Okta API it used. By default a single API token may use 50
+ percent of an org wide limit. The details list the budget of every API.
+
+ Also counts rate limit warnings and violations by anything in the tenant
+ during the lookback window. They are WARN from the first one.
+discovery:
+ One service per tenant.

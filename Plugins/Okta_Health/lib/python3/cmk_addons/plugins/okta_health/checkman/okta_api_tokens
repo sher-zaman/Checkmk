@@ -1,0 +1,14 @@
+title: Okta: API Tokens
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Reports the API tokens configured in the tenant and the time remaining until
+ the soonest expiry. Expired tokens are reported as CRIT and named in the
+ service details.
+
+ Tokens that carry no expiry date are counted but do not contribute to the
+ expiry evaluation, and no value is invented for them.
+discovery:
+ One service per tenant.

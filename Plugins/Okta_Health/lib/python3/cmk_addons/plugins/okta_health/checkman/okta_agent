@@ -1,0 +1,24 @@
+title: Okta: Directory Agent Health
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Monitors the health of an individual Okta directory agent: Active Directory,
+ LDAP, IWA, MFA, on premises provisioning, Radius or RUM.
+
+ The service state is taken from the operationalStatus verdict that Okta
+ reports for the agent, rather than from a locally computed threshold.
+ OPERATIONAL maps to OK, DEGRADED to WARN, DISRUPTED to CRIT and INACTIVE to
+ WARN. Each mapping can be overridden by rule.
+
+ The check also reports the installed agent version, whether that version is
+ the latest generally available release, the time since the agent last
+ connected to Okta, and the outcome of the most recent agent auto update.
+
+ Okta marks an agent as disconnected after roughly 120 seconds without
+ contact, so reading it more often than that gains nothing.
+item:
+ The agent type followed by the agent name, for example {AD DC01}.
+discovery:
+ One service for each non hidden agent returned by the agent pools endpoint.

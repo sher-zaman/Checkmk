@@ -1,0 +1,11 @@
+title: Okta: Event Hooks
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Reports the event hooks configured on the tenant, how many are active, and
+ how many active hooks remain unverified. An unverified hook does not deliver
+ events, so this is reported as WARN by default.
+discovery:
+ One service per tenant.

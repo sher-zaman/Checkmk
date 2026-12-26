@@ -1,0 +1,14 @@
+title: Okta: Identity Provider Certificate
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Monitors an external identity provider configured on the tenant. Reports the
+ provider status and type, and the time until the partner's signing certificate
+ expires. Sign-ins through the provider stop when it does. Providers without a
+ certificate, such as social logins, only report their status.
+item:
+ The literal string {IdP} followed by the provider name.
+discovery:
+ One service per identity provider.

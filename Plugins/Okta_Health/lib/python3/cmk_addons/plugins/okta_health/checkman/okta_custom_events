@@ -1,0 +1,10 @@
+title: Okta: Custom Event Filter
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Counts the System Log events that match the additional filter of the agent
+ rule and lists the latest ones. Only counted unless a rule sets levels.
+discovery:
+ One service if a filter is set in the agent rule.

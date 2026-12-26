@@ -1,0 +1,1162 @@
+#!/usr/bin/env python3
+"""
+Checkmk special agent for Okta.
+
+Collects agent health, credential and certificate expiry, platform health,
+posture configuration and identity security signals from the Okta Admin
+Management API, and emits them as JSON agent sections.
+
+Field names, enum values and query parameters follow the Okta Admin Management
+API OpenAPI specification.
+
+Author:   Sher Zaman
+Company:  FirmaTRUST | Managed IT and Cybersecurity
+Email:    sher[at]sherz[dot]dev
+Website:  https://sherz.dev
+LinkedIn: https://www.linkedin.com/in/sher-zaman-95b008114/
+Repo:     https://github.com/sher-zaman/Checkmk
+
+License: GPL-2.0-only
+"""
+
+import argparse
+import json
+import os
+import re
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from functools import partial
+
+VERSION = "1.0.0"
+USER_AGENT = f"Checkmk-okta_health/{VERSION}"
+
+# ---------------------------------------------------------------------------
+# Password store resolution.
+#
+# The credential is passed as a password store reference of the form
+# "<id>:<store file>" rather than as plaintext, so it never appears in argv or
+# in the process table. Resolving that reference needs Checkmk's password
+# store, which is present when the agent is invoked by the Checkmk core but not
+# when it is run by hand. Manual runs supply the plaintext value instead.
+#
+# Both paths are imported independently and tried in turn. On Checkmk 2.5 the
+# dedicated API resolves the reference with dereference_secret(). On 2.3 and
+# 2.4 that module does not exist and the internal lookup() is used. Selecting a
+# path on import alone would make the fallback unreachable.
+# ---------------------------------------------------------------------------
+try:  # Checkmk 2.5+
+    from cmk.password_store import v1_unstable as _pwstore_v1
+except ImportError:  # pragma: no cover - depends on execution environment
+    _pwstore_v1 = None
+
+try:  # Checkmk 2.3 and 2.4, and 2.5 as a fallback
+    from cmk.utils import password_store as _pwstore_legacy
+except ImportError:  # pragma: no cover
+    _pwstore_legacy = None
+
+
+def resolve_from_store(reference):
+    """Resolve a "<id>:<store file>" reference into the real secret."""
+    if ":" not in reference:
+        sys.stderr.write("Malformed secret reference, expected <id>:<store file>\n")
+        sys.exit(1)
+    secret_id, store_file = reference.split(":", 1)
+
+    attempts = []
+    for label, module, name, call_args in (
+        ("cmk.password_store.v1_unstable", _pwstore_v1, "dereference_secret",
+         (reference,)),
+        ("cmk.utils.password_store", _pwstore_legacy, "lookup",
+         (Path(store_file), secret_id)),
+    ):
+        func = getattr(module, name, None)
+        if not callable(func):
+            attempts.append(f"{label}.{name}: not available")
+            continue
+        try:
+            value = func(*call_args)
+            reveal = getattr(value, "reveal", None)
+            value = reveal() if callable(reveal) else value
+        except Exception as e:  # noqa: BLE001 - try the next path
+            # Only the reason is reported, never the credential.
+            attempts.append(f"{label}.{name}: {type(e).__name__}: {e}")
+            continue
+        if value:
+            return value
+        attempts.append(f"{label}.{name}: returned nothing")
+
+    sys.stderr.write("Could not resolve the API token from the Checkmk "
+                     "password store:\n")
+    for attempt in attempts:
+        sys.stderr.write(f"  {attempt}\n")
+    sys.exit(1)
+
+
+def pick_secret(plain, reference):
+    """Plaintext wins for manual runs, otherwise resolve the store reference."""
+    if plain:
+        return plain
+    if reference:
+        return resolve_from_store(reference)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Section envelope
+#
+# Every section carries an explicit status. A check must never interpret an
+# absent or empty payload as healthy, because Okta returns HTTP 200 with an
+# empty array when a service app holds the scope but no admin role. That is an
+# authorisation failure wearing the costume of a healthy empty result.
+# ---------------------------------------------------------------------------
+def envelope(status, data=None, detail=None, **extra):
+    payload = {"status": status}
+    if detail:
+        payload["detail"] = detail
+    if data is not None:
+        payload["data"] = data
+    payload.update(extra)
+    return payload
+
+
+def emit(section, payload, cached=None):
+    """cached is (timestamp, interval) and makes Checkmk show the data's age."""
+    marker = f":cached({int(cached[0])},{int(cached[1])})" if cached else ""
+    sys.stdout.write(f"<<<{section}{marker}:sep(0)>>>\n")
+    sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+
+
+def iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+class OktaError(Exception):
+    def __init__(self, message, status=None, code=None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+class OktaFatal(Exception):
+    """Token rejected or Okta unreachable. Nothing else in the run can work."""
+
+
+def failure(error):
+    """
+    Describe one failed sub-request.
+
+    Not allowed is a lasting property of the credential's role, so it is kept
+    apart from a real error, which should raise an alert.
+    """
+    if error.status == 403:
+        return {"denied": True}
+    return {"error": str(error)}
+
+
+def bucket_path(url):
+    """API path with object ids replaced, since a bucket spans all objects."""
+    path = urllib.parse.urlparse(url).path
+    return re.sub(r"^(/api/v1/(?:apps|idps))/(?!credentials/)[^/]+", r"\1/{id}",
+                  re.sub(r"(/credentials/keys)/[^/]+$", r"\1/{kid}", path))
+
+
+class OktaClient:
+    def __init__(self, org, token, timeout=30, verify=True):
+        self.base = f"https://{org}"
+        self.token = token
+        self.timeout = timeout
+        self.ctx = ssl.create_default_context()
+        if not verify:
+            self.ctx.check_hostname = False
+            self.ctx.verify_mode = ssl.CERT_NONE
+        self.rate_limit = {}
+        self.call_count = 0
+
+    def _request(self, url, retries=1):
+        req = urllib.request.Request(url, method="GET")
+        req.add_header("Accept", "application/json")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("User-Agent", USER_AGENT)
+        req.add_header("Authorization", f"SSWS {self.token}")
+        self.call_count += 1
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=self.ctx) as r:
+                self._capture_rate_limit(r.headers, url)
+                body = r.read().decode("utf-8", "replace")
+                return json.loads(body) if body.strip() else None, r.headers
+        except urllib.error.HTTPError as e:
+            self._capture_rate_limit(e.headers, url)
+            raw = e.read().decode("utf-8", "replace")
+            try:
+                err = json.loads(raw)
+            except json.JSONDecodeError:
+                err = {}
+            if e.code == 401:
+                raise OktaFatal("Okta rejected the API token: "
+                                + (err.get("errorSummary") or "HTTP 401"))
+            if e.code == 429 and retries > 0:
+                # Only a short wait fits inside the check timeout. Otherwise
+                # give up, a later run tries again.
+                wait = self._seconds_to_reset(e.headers)
+                if wait <= 5:
+                    time.sleep(wait)
+                    return self._request(url, retries - 1)
+            raise OktaError(
+                err.get("errorSummary") or f"HTTP {e.code}",
+                status=e.code,
+                code=err.get("errorCode"),
+            )
+        except urllib.error.URLError as e:
+            raise OktaFatal(f"cannot connect to {self.base}: {e.reason}")
+        except TimeoutError:
+            raise OktaError(f"no answer within {self.timeout} seconds")
+        except json.JSONDecodeError as e:
+            raise OktaError(f"invalid JSON in response: {e}")
+
+    @staticmethod
+    def _seconds_to_reset(headers):
+        try:
+            reset = int(headers.get("X-Rate-Limit-Reset", 0))
+            return max(1, reset - int(time.time()) + 1)
+        except (TypeError, ValueError):
+            return 60
+
+    def _capture_rate_limit(self, headers, url):
+        limit = headers.get("X-Rate-Limit-Limit")
+        if not limit:
+            return
+        path = bucket_path(url)
+        try:
+            remaining = int(headers.get("X-Rate-Limit-Remaining", -1))
+            limit_i = int(limit)
+        except (TypeError, ValueError):
+            return
+        # Concurrent limit breaches report 0/0. Do not record those as a real
+        # budget reading, they would look like total exhaustion.
+        if limit_i <= 0:
+            return
+        prev = self.rate_limit.get(path)
+        if prev is None or remaining < prev["remaining"]:
+            self.rate_limit[path] = {
+                "limit": limit_i,
+                "remaining": remaining,
+                "reset": headers.get("X-Rate-Limit-Reset"),
+            }
+
+    def _next_link(self, headers):
+        """Next page URL from the Link header, or None."""
+        for part in (headers.get("Link") or headers.get("link") or "").split(","):
+            if 'rel="next"' in part:
+                m = re.search(r"<([^>]+)>", part)
+                if m:
+                    return m.group(1)
+        return None
+
+    def _same_host(self, url):
+        """The token is only ever sent to the configured tenant."""
+        return (urllib.parse.urlparse(url).netloc.lower()
+                == urllib.parse.urlparse(self.base).netloc.lower())
+
+    def get(self, path, params=None):
+        """Single GET. Returns the decoded body."""
+        url = self.base + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        body, _ = self._request(url)
+        return body
+
+    def get_paged(self, path, params=None, max_pages=5, key="value"):
+        """
+        Follow Okta's Link header rather than constructing page URLs, because
+        the cursor format is not a stable contract. key names the list inside
+        responses that wrap it in an object. Returns (items, truncated).
+        """
+        url = self.base + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        items = []
+        pages = 0
+        while url and pages < max_pages:
+            body, headers = self._request(url)
+            if isinstance(body, list):
+                items.extend(body)
+            elif isinstance(body, dict) and isinstance(body.get(key), list):
+                items.extend(body[key])
+            else:
+                raise OktaError(f"unexpected response format from {path}")
+            pages += 1
+            url = self._next_link(headers)
+            if url and not self._same_host(url):
+                return items, True
+        return items, bool(url)
+
+
+# ---------------------------------------------------------------------------
+# Cache
+#
+# Checkmk runs a special agent every minute. Expiry dates and settings change
+# far more slowly, and reading them every minute would use up the token's rate
+# limit: signing keys alone cost one call per app. A failure is kept for a
+# shorter time, so it neither lingers nor causes a call every minute. No
+# credential is ever stored.
+# ---------------------------------------------------------------------------
+# Runs are about a minute apart, give or take a few seconds. Without this
+# tolerance a reading that is due would often wait for one more run.
+DUE_TOLERANCE = 20
+RETRY_AFTER = {"error": 300, "forbidden": 3600}
+
+
+def is_due(read_at, interval):
+    age = time.time() - read_at
+    return age < 0 or age >= interval - DUE_TOLERANCE
+
+
+class Cache:
+    def __init__(self, org, enabled=True):
+        root = os.environ.get("OMD_ROOT")
+        self.dir = None
+        if enabled and root:
+            name = re.sub(r"[^a-z0-9.\-]", "_", org.lower())
+            self.dir = Path(root) / "tmp" / "check_mk" / "okta_health" / name
+
+    def load(self, name):
+        if not self.dir:
+            return None
+        try:
+            record = json.loads((self.dir / f"{name}.json").read_text())
+        except (OSError, ValueError):
+            return None
+        return record if isinstance(record, dict) else None
+
+    def save(self, name, record):
+        if not self.dir:
+            return
+        target = self.dir / f"{name}.json"
+        temp = self.dir / f".{name}.{os.getpid()}"
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            temp.write_text(json.dumps(record))
+            temp.chmod(0o600)
+            temp.replace(target)  # atomic, a parallel run never sees half a file
+        except OSError as e:
+            sys.stderr.write(f"Cache not written: {e}\n")
+
+    def fetch(self, name, interval, collector, *args):
+        """Return (payload, timestamp). args are part of what is cached."""
+        now = time.time()
+        wanted = json.dumps([VERSION, args], default=str)
+        record = self.load(name)
+        if record and record.get("args") == wanted:
+            keep = min(interval, RETRY_AFTER.get(record.get("problem"), interval))
+            if not is_due(record.get("time", 0), keep):
+                return record["payload"], record["time"]
+        payload = guarded(collector, *args)
+        problem = "error" if has_error(payload) else payload.get("status")
+        self.save(name, {"time": now, "args": wanted, "problem": problem,
+                         "payload": payload})
+        return payload, now
+
+    def usage(self, client):
+        """
+        What this extension costs. Most runs make no call at all, so the calls
+        and the budget readings of the last hour are reported.
+        """
+        now = time.time()
+        record = self.load("usage") or {}
+        calls = [c for c in record.get("calls") or [] if 0 <= now - c[0] < 3600]
+        buckets = {p: b for p, b in (record.get("buckets") or {}).items()
+                   if 0 <= now - b.get("seen", 0) < 3600}
+        if client.call_count:
+            calls.append([now, client.call_count])
+        for path, reading in client.rate_limit.items():
+            buckets[path] = dict(reading, seen=now)
+        self.save("usage", {"calls": calls, "buckets": buckets})
+        return {"buckets": buckets, "calls_made": client.call_count,
+                "calls_last_hour": sum(n for _time, n in calls)}
+
+
+def has_error(node):
+    """True if any sub-request in a payload failed for a passing reason."""
+    if isinstance(node, dict):
+        return bool(node.get("error")) or any(has_error(v) for v in node.values())
+    if isinstance(node, list):
+        return any(has_error(v) for v in node)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Collectors. Each returns a section envelope and never raises.
+# ---------------------------------------------------------------------------
+def guarded(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except OktaError as e:
+        status = "forbidden" if e.status == 403 else "error"
+        return envelope(status, detail=str(e), error_code=e.code, http_status=e.status)
+    except OktaFatal:
+        raise
+    except Exception as e:  # noqa: BLE001 - a collector must not kill the run
+        return envelope("error", detail=f"{type(e).__name__}: {e}")
+
+
+def normalise_epoch(value):
+    """lastConnection is a Unix timestamp in milliseconds."""
+    if not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return value / 1000.0
+
+
+def collect_agents(client):
+    pools, _ = client.get_paged("/api/v1/agentPools", {"limitPerPoolType": 20})
+    if not pools:
+        return (
+            envelope("empty", data=[], detail="no agent pools returned"),
+            envelope("empty", data=[], detail="no agent pools returned"),
+        )
+    pool_rows, agent_rows = [], []
+    for pool in pools:
+        agents = pool.get("agents") or []
+        pool_rows.append({
+            "id": pool.get("id"),
+            "name": pool.get("name"),
+            "type": pool.get("type"),
+            "operational_status": pool.get("operationalStatus"),
+            "disrupted_agents": pool.get("disruptedAgents"),
+            "inactive_agents": pool.get("inactiveAgents"),
+            "agent_count": len(agents),
+        })
+        for agent in agents:
+            if agent.get("isHidden"):
+                continue
+            agent_rows.append({
+                "id": agent.get("id"),
+                "name": agent.get("name"),
+                "type": agent.get("type"),
+                "pool_name": pool.get("name"),
+                "operational_status": agent.get("operationalStatus"),
+                "version": agent.get("version"),
+                "is_latest": agent.get("isLatestGAedVersion"),
+                "last_connection": normalise_epoch(agent.get("lastConnection")),
+                "last_connection_raw": agent.get("lastConnection"),
+                "update_status": agent.get("updateStatus"),
+                "update_message": agent.get("updateMessage"),
+            })
+    return envelope("ok", data=pool_rows), envelope("ok", data=agent_rows)
+
+
+def collect_agent_data(client):
+    """Pools and agents come from one call and are cached together."""
+    pools, agents = collect_agents(client)
+    return envelope("ok", pools=pools, agents=agents)
+
+
+def collect_api_tokens(client):
+    tokens, truncated = client.get_paged("/api/v1/api-tokens")
+    rows = [{
+        "id": t.get("id"),
+        "name": t.get("name"),
+        "client_name": t.get("clientName"),
+        "expires_at": t.get("expiresAt"),
+        "created": t.get("created"),
+        "last_updated": t.get("lastUpdated"),
+    } for t in tokens]
+    return envelope("ok" if rows else "empty", data=rows, truncated=truncated)
+
+
+# Okta lists its own address among the domains. Okta looks after that
+# certificate and reports no expiry date for it.
+OKTA_OWNED = (".okta.com", ".oktapreview.com", ".okta-emea.com", ".okta-gov.com",
+              ".okta.mil", ".trexcloud.com")
+
+
+def collect_domains(client):
+    domains, _ = client.get_paged("/api/v1/domains", key="domains")
+    rows = []
+    for d in domains:
+        cert = d.get("publicCertificate") or {}
+        rows.append({
+            "id": d.get("id"),
+            "domain": d.get("domain"),
+            "okta_owned": str(d.get("domain", "")).lower().endswith(OKTA_OWNED),
+            "validation_status": d.get("validationStatus"),
+            "certificate_source": d.get("certificateSourceType"),
+            "expiration": cert.get("expiration"),
+            "subject": cert.get("subject"),
+        })
+    return envelope("ok" if rows else "empty", data=rows)
+
+
+APP_KEYS_PER_RUN = 15
+APP_KEYS_BUCKET = "/api/v1/apps/{id}/credentials/keys"
+
+
+def key_in_use(keys, active_kid):
+    """
+    Pick the key an app signs with. Apps keep old keys after a rotation, and
+    those expire without any effect. If Okta does not name the active key, the
+    one that is valid longest is the best candidate.
+    """
+    for key in keys:
+        if active_kid and key.get("kid") == active_kid:
+            return key
+    dated = [k for k in keys if k.get("expiresAt")]
+    return max(dated, key=lambda k: k["expiresAt"]) if dated else None
+
+
+def collect_app_keys(client, cache, max_apps, interval):
+    """
+    Signing keys cost one call per app, so they are read a few apps at a time
+    and remembered. A full round takes a few minutes after the first start and
+    is then refreshed in the background.
+    """
+    now = time.time()
+    state = cache.load("app_keys") or {}
+    known = state.get("keys") or {}
+    if (state.get("version") != VERSION
+            or is_due(state.get("listed", 0), interval)):
+        apps, truncated = client.get_paged(
+            "/api/v1/apps", {"limit": 200, "filter": 'status eq "ACTIVE"'},
+            max_pages=5)
+        state = {
+            "version": VERSION, "listed": now, "truncated": truncated,
+            "apps": [{"id": a["id"], "label": a.get("label"),
+                      "kid": ((a.get("credentials") or {}).get("signing")
+                              or {}).get("kid")}
+                     for a in apps
+                     if a.get("id") and str(a.get("signOnMode", "")).startswith("SAML")],
+        }
+    apps = state["apps"][:max_apps]
+
+    def due(app):
+        entry = known.get(app["id"])
+        if not entry or entry.get("kid") != app["kid"]:
+            return 0  # never read, or the app switched to another key
+        return entry["read"]
+
+    for app in sorted(apps, key=due)[:APP_KEYS_PER_RUN]:
+        if due(app) and not is_due(due(app), interval):
+            break
+        budget = client.rate_limit.get(APP_KEYS_BUCKET)
+        if budget and budget["remaining"] < budget["limit"] / 2:
+            break
+        entry = {"kid": app["kid"], "read": now}
+        try:
+            keys = client.get(f"/api/v1/apps/{app['id']}/credentials/keys") or []
+            entry["expires_at"] = (key_in_use(keys, app["kid"]) or {}).get("expiresAt")
+        except OktaError as e:
+            if e.status == 429:
+                break
+            entry["failed"] = str(e)
+        known[app["id"]] = entry
+
+    state["keys"] = {a["id"]: known[a["id"]] for a in state["apps"] if a["id"] in known}
+    cache.save("app_keys", state)
+    rows = [{"app_label": a["label"] or a["id"],
+             "expires_at": known[a["id"]].get("expires_at"),
+             "failed": known[a["id"]].get("failed")}
+            for a in apps if a["id"] in known]
+    return envelope(
+        "ok" if apps else "empty", data=rows,
+        saml_app_count=len(state["apps"]), selected=len(apps),
+        truncated=state["truncated"],
+    )
+
+
+def collect_idp_keys(client):
+    """
+    Reads the certificate each identity provider signs with. That is the
+    partner's certificate, and sign-ins through the provider stop when it
+    expires. Okta's own key for the provider is not checked.
+    """
+    idps, truncated = client.get_paged("/api/v1/idps", {"limit": 50})
+    rows = []
+    for idp in idps:
+        trust = (((idp.get("protocol") or {}).get("credentials") or {})
+                 .get("trust") or {})
+        kids = [trust.get("kid")] + list(trust.get("additionalKids") or [])
+        entry = {"name": idp.get("name"), "type": idp.get("type"),
+                 "status": idp.get("status"), "certs": []}
+        for kid in [k for k in kids if k]:
+            try:
+                key = client.get("/api/v1/idps/credentials/keys/"
+                                 + urllib.parse.quote(str(kid), safe="")) or {}
+                entry["certs"].append({"kid": kid, "expires_at": key.get("expiresAt")})
+            except OktaError as e:
+                entry["error"] = str(e)
+        rows.append(entry)
+    return envelope("ok" if rows else "empty", data=rows, truncated=truncated)
+
+
+def collect_event_hooks(client):
+    hooks, _ = client.get_paged("/api/v1/eventHooks")
+    return envelope("ok" if hooks else "empty", data=[{
+        "id": h.get("id"), "name": h.get("name"), "status": h.get("status"),
+        "verification_status": h.get("verificationStatus"),
+    } for h in hooks])
+
+
+def collect_log_streams(client):
+    streams, _ = client.get_paged("/api/v1/logStreams")
+    return envelope("ok" if streams else "empty", data=[{
+        "id": s.get("id"), "name": s.get("name"),
+        "type": s.get("type"), "status": s.get("status"),
+    } for s in streams])
+
+
+def collect_posture(client):
+    out = {}
+    try:
+        org = client.get("/api/v1/org") or {}
+        out["org"] = {"status": org.get("status"), "subdomain": org.get("subdomain"),
+                      "company_name": org.get("companyName"),
+                      "expires_at": org.get("expiresAt")}
+    except OktaError as e:
+        out["org"] = failure(e)
+    try:
+        ti = client.get("/api/v1/threats/configuration") or {}
+        out["threat_insight"] = {"action": ti.get("action"),
+                                 "exclude_zone_count": len(ti.get("excludeZones") or [])}
+    except OktaError as e:
+        out["threat_insight"] = failure(e)
+    try:
+        sup = client.get("/api/v1/org/privacy/oktaSupport") or {}
+        out["okta_support"] = {"support": sup.get("support"),
+                               "expiration": sup.get("expiration"),
+                               "case_number": sup.get("caseNumber")}
+    except OktaError as e:
+        out["okta_support"] = failure(e)
+    try:
+        rules, _ = client.get_paged("/api/v1/behaviors")
+        out["behaviors"] = [{"name": b.get("name"), "type": b.get("type"),
+                             "status": b.get("status")} for b in rules]
+    except OktaError as e:
+        out["behavior_access"] = failure(e)
+    return envelope("ok", data=out)
+
+
+# Statuses worth counting. DEPROVISIONED and STAGED are deliberately excluded:
+# on a long-lived tenant they run to many thousands of objects and carry no
+# operational signal, so paginating them would burn the rate limit budget.
+# Locked out accounts are read more often than the others.
+LOCKED_STATUS = ("LOCKED_OUT",)
+OTHER_STATUSES = ("SUSPENDED", "PASSWORD_EXPIRED", "RECOVERY")
+
+
+def collect_accounts(client, statuses, max_pages, sample_size):
+    results = {}
+    for status in statuses:
+        try:
+            users, truncated = client.get_paged(
+                "/api/v1/users",
+                {"filter": f'status eq "{status}"', "limit": 200},
+                max_pages=max_pages,
+            )
+            results[status] = {
+                "count": len(users),
+                "truncated": truncated,
+                "sample": [
+                    {"id": u.get("id"),
+                     "login": (u.get("profile") or {}).get("login"),
+                     "status_changed": u.get("statusChanged")}
+                    for u in users[:sample_size]
+                ],
+            }
+        except OktaError as e:
+            results[status] = failure(e)
+    return envelope("ok", data=results)
+
+
+_KV_SPLIT = re.compile(r"(?:^|,\s*)([A-Za-z][A-Za-z0-9 _\-]*?)=")
+
+
+def parse_okta_kv(blob):
+    """
+    Parse Okta's brace-delimited key-value debugData strings, for example:
+
+      {previousLevel=LOW, level=MEDIUM, detectionName=Session Influenced User
+       Risk, reasons=Associated sessionId is suspected to be hijacked,
+       issuer=OKTA}
+
+    Splitting on commas corrupts this format, because a value such as
+    "reasons=Anomalous Geo-Distance, New Device, New ASN" contains commas of
+    its own. Splitting on the positions where a "key=" token begins keeps
+    multi-valued fields intact.
+    """
+    if not isinstance(blob, str):
+        return {}
+    text = blob.strip()
+    if text.startswith("{") and text.endswith("}"):
+        text = text[1:-1]
+    matches = list(_KV_SPLIT.finditer(text))
+    if not matches:
+        return {}
+    out = {}
+    for i, m in enumerate(matches):
+        key = m.group(1).strip()
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        out[key] = text[start:end].strip()
+    return out
+
+
+def summarise_risk_events(events):
+    """Break ITP risk detections down by detection name and risk level."""
+    detections, levels = {}, {}
+    for ev in events:
+        debug = ((ev.get("debugContext") or {}).get("debugData") or {})
+        risk = parse_okta_kv(debug.get("risk") or debug.get("Risk") or "")
+        name = risk.get("detectionName")
+        if name:
+            detections[name] = detections.get(name, 0) + 1
+        level = (risk.get("level") or "").upper()
+        if level:
+            levels[level] = levels.get(level, 0) + 1
+    return {
+        "by_detection": dict(sorted(detections.items(), key=lambda x: -x[1])),
+        "by_level": levels,
+    }
+
+
+def is_password_factor(event):
+    """
+    Identity Engine logs a wrong password as a failed factor too. Only the
+    second factor belongs in the MFA count.
+    """
+    debug = (event.get("debugContext") or {}).get("debugData") or {}
+    return debug.get("factor") == "PASSWORD_AS_FACTOR"
+
+
+def summarise_provisioning(events):
+    """
+    Group provisioning failures by application, account and operation. The
+    check needs all three together to leave out known failures by rule.
+    """
+    groups = {}
+    for ev in events:
+        app, names = "unknown application", []
+        for target in ev.get("target") or []:
+            if target.get("type") == "AppInstance":
+                app = target.get("displayName") or app
+            elif target.get("type") in ("User", "AppUser"):
+                # Login and display name, so a rule can use either.
+                for name in (target.get("alternateId"), target.get("displayName")):
+                    if name and name not in names:
+                        names.append(name)
+        operation = str(ev.get("eventType")).rsplit(".", 1)[-1].replace("_", " ")
+        key = (app, tuple(names), operation)
+        groups[key] = groups.get(key, 0) + 1
+    ordered = sorted(groups.items(), key=lambda item: -item[1])
+    return {"failures": [
+        {"app": app, "names": list(names), "operation": operation, "count": n}
+        for (app, names, operation), n in ordered
+    ]}
+
+
+RECENT_EVENTS = 10
+
+
+def describe_event(ev):
+    """The few facts about one event that help someone looking into it."""
+    targets = ev.get("target") or []
+    account = next((t.get("alternateId") for t in targets
+                    if t.get("type") == "User" and t.get("alternateId")), None)
+    account = account or (ev.get("actor") or {}).get("alternateId")
+    debug = (ev.get("debugContext") or {}).get("debugData") or {}
+    risk = parse_okta_kv(debug.get("risk") or "")
+    about = [
+        next((t.get("displayName") for t in targets
+              if t.get("type") == "AppInstance"), None),
+        debug.get("factor"),
+        risk.get("detectionName"),
+        f"risk {risk['level']}" if risk.get("level") else None,
+        (ev.get("outcome") or {}).get("reason"),
+    ]
+    return {
+        "time": str(ev.get("published") or "")[:16].replace("T", " "),
+        "type": ev.get("eventType"),
+        "account": account,
+        "ip": (ev.get("client") or {}).get("ipAddress"),
+        "about": [str(a)[:120] for a in about if a],
+    }
+
+
+def search_log(client, log_filter, hours, max_pages):
+    """
+    Always a bounded request: both since and until are set. A polling request
+    returns a next link forever, even with an empty page, which would make a
+    naive pagination loop run until the agent times out.
+    """
+    now = datetime.now(timezone.utc)
+    return client.get_paged(
+        "/api/v1/logs",
+        {
+            "since": iso(now - timedelta(hours=hours)),
+            "until": iso(now),
+            "filter": log_filter,
+            "limit": 1000,
+            "sortOrder": "DESCENDING",
+        },
+        max_pages=max_pages,
+    )
+
+
+def summarise_events(label, events, truncated, hours):
+    drop, detail = _DROP.get(label), _DETAILS.get(label)
+    if drop:
+        events = [ev for ev in events if not drop(ev)]
+    histogram = {}
+    for ev in events:
+        et = ev.get("eventType", "unknown")
+        histogram[et] = histogram.get(et, 0) + 1
+    summary = {
+        "count": len(events),
+        "truncated": truncated,
+        "window_hours": hours,
+        "by_event_type": dict(sorted(histogram.items(), key=lambda x: -x[1])[:15]),
+        "recent": [describe_event(ev) for ev in events[:RECENT_EVENTS]],
+    }
+    if detail:
+        summary.update(detail(events))
+    return summary
+
+
+def analyse_bruteforce(events, top_n=10):
+    """
+    Separate a targeted attack from a spray.
+
+    Both look identical in a total failure count. Grouping by source IP and by
+    account tells them apart: a targeted brute force concentrates many failures
+    on few accounts, while a spray fans a few failures across many accounts,
+    usually from one address. Alerting on the total alone produces a false page
+    every time a service account keeps a stale password.
+    """
+    # One failed attempt can leave several events that share a transaction id.
+    # They are merged first, so an attempt is counted once.
+    attempts = {}
+    for n, ev in enumerate(events):
+        actor = ev.get("actor") or {}
+        ip = (ev.get("client") or {}).get("ipAddress") or "unknown"
+        user = actor.get("alternateId") or actor.get("displayName") or "unknown"
+        key = (ev.get("transaction") or {}).get("id") or f"single-{n}"
+        seen_ip, seen_user = attempts.get(key, ("unknown", "unknown"))
+        attempts[key] = (seen_ip if seen_ip != "unknown" else ip,
+                         seen_user if seen_user != "unknown" else user)
+
+    by_ip, by_user, ip_users = {}, {}, {}
+    for ip, actor in attempts.values():
+        by_ip[ip] = by_ip.get(ip, 0) + 1
+        by_user[actor] = by_user.get(actor, 0) + 1
+        ip_users.setdefault(ip, set()).add(actor)
+
+    top_ips = sorted(by_ip.items(), key=lambda x: -x[1])[:top_n]
+    top_users = sorted(by_user.items(), key=lambda x: -x[1])[:top_n]
+    # Spray signature: the single noisiest address spread across many accounts.
+    spray_ip, spray_accounts = None, 0
+    for ip, accounts in ip_users.items():
+        if ip != "unknown" and len(accounts) > spray_accounts:
+            spray_ip, spray_accounts = ip, len(accounts)
+
+    return {
+        "total_failures": len(attempts),
+        "distinct_ips": len([k for k in by_ip if k != "unknown"]),
+        "distinct_users": len([k for k in by_user if k != "unknown"]),
+        "top_ips": [{"ip": ip, "failures": n} for ip, n in top_ips],
+        "top_users": [{"user": u, "failures": n} for u, n in top_users],
+        "max_failures_single_user": top_users[0][1] if top_users else 0,
+        "max_failures_single_ip": top_ips[0][1] if top_ips else 0,
+        "spray_ip": spray_ip,
+        "spray_distinct_accounts": spray_accounts,
+    }
+
+
+# Event type filters. Every string below is taken from Okta's published event
+# type catalog, not from the prose documentation pages. The rate limit page in
+# particular documents names such as "system.rate.limit.violation" which do not
+# exist in the catalog; a filter built on those matches nothing and reports
+# healthy forever.
+_EVENT_FILTERS = {
+    "rate_limit": (
+        'eventType sw "system.org.rate_limit." '
+        'or eventType sw "system.operation.rate_limit." '
+        'or eventType sw "system.client.rate_limit." '
+        'or eventType eq "core.concurrency.org.limit.violation" '
+        'or eventType eq "system.client.concurrency_rate_limit.violation" '
+        'or eventType eq "system.operation.concurrency_limit.violation"'
+    ),
+    "threat": (
+        'eventType eq "security.threat.detected" '
+        'or eventType eq "security.attack.start" '
+        'or eventType eq "security.attack.end" '
+        'or eventType eq "security.breached_credential.detected" '
+        'or eventType eq "security.request.blocked"'
+    ),
+    # Identity Threat Protection. Present only on licensed Identity Engine
+    # orgs, so an empty result here is informational, not a fault.
+    "risk_detect": (
+        'eventType eq "user.risk.detect" or eventType eq "user.risk.change"'
+    ),
+    "user_reported": (
+        'eventType eq "user.account.report_suspicious_activity_by_enduser"'
+    ),
+    "sso_failure": (
+        'eventType eq "user.authentication.sso" and outcome.result eq "FAILURE"'
+    ),
+    "mfa_failure": (
+        'eventType eq "user.authentication.auth_via_mfa" '
+        'and outcome.result eq "FAILURE"'
+    ),
+    # Accounts Okta could not create, update or remove in an application, and
+    # passwords it could not push.
+    "provisioning": (
+        'eventType sw "application.provision." and outcome.result eq "FAILURE"'
+    ),
+    # Sign-ins that Okta's own risk engine scored HIGH. The risk field is a
+    # documented filter target, unlike debugContext.debugData.url which Okta
+    # rejects with E0000031 when the contains operator is used against it.
+    "high_risk_signin": (
+        'eventType eq "user.session.start" '
+        'and debugContext.debugData.risk co "level=HIGH"'
+    ),
+}
+
+# Categories whose events are examined further, rather than only being counted.
+_DETAILS = {
+    "risk_detect": summarise_risk_events,
+    "provisioning": summarise_provisioning,
+}
+_DROP = {"mfa_failure": is_password_factor}
+
+# Categories that share one search, to save calls. Frequent failures are kept
+# apart from the rare security signals, so they cannot crowd them out.
+_SEARCHES = (
+    ("rate_limit", "risk_detect", "user_reported", "high_risk_signin"),
+    ("sso_failure", "mfa_failure", "provisioning"),
+)
+
+
+def categorise(ev):
+    """Which category of _EVENT_FILTERS an event from a shared search belongs to."""
+    kind = str(ev.get("eventType") or "")
+    if "rate_limit" in kind or "concurrency" in kind:
+        return "rate_limit"
+    if kind == "user.session.start":
+        return "high_risk_signin"
+    if kind.startswith("user.risk."):
+        return "risk_detect"
+    if kind.startswith("application.provision."):
+        return "provisioning"
+    return {
+        "user.account.report_suspicious_activity_by_enduser": "user_reported",
+        "user.authentication.sso": "sso_failure",
+        "user.authentication.auth_via_mfa": "mfa_failure",
+    }.get(kind)
+
+# Not every failed sign-in produces a user.session.start event. Identity Engine
+# logs some of them only as a failed factor, passwords included.
+_BRUTEFORCE_FILTER = (
+    '(eventType eq "user.session.start" '
+    'or eventType eq "user.authentication.auth_via_mfa") '
+    'and outcome.result eq "FAILURE"'
+)
+
+
+def collect_category(client, label, log_filter, hours, max_pages):
+    """One category with a search of its own."""
+    try:
+        events, truncated = search_log(client, log_filter, hours, max_pages)
+        return dict(summarise_events(label, events, truncated, hours),
+                    filter=log_filter)
+    except OktaError as e:
+        return dict(failure(e), filter=log_filter)
+
+
+def collect_threats(client, hours, max_pages):
+    return envelope("ok", data={"threat": collect_category(
+        client, "threat", _EVENT_FILTERS["threat"], hours, max_pages)})
+
+
+def collect_events(client, hours, max_pages, extra_filter=None):
+    data = {}
+    for labels in _SEARCHES:
+        combined = " or ".join(f"({_EVENT_FILTERS[label]})" for label in labels)
+        try:
+            events, truncated = search_log(client, combined, hours, max_pages)
+        except OktaError as e:
+            if e.status != 400:
+                data.update({label: failure(e) for label in labels})
+                continue
+            # Okta refused the filter. Separate searches show which part.
+            truncated = True
+        if truncated:
+            # Too much for one search, so nothing may be left out.
+            for label in labels:
+                data[label] = collect_category(
+                    client, label, _EVENT_FILTERS[label], hours, max_pages)
+            continue
+        for label in labels:
+            data[label] = summarise_events(
+                label, [ev for ev in events if categorise(ev) == label], False, hours)
+    if extra_filter:
+        data["custom"] = collect_category(
+            client, "custom", extra_filter, hours, max_pages)
+    return envelope("ok", data=data)
+
+
+def collect_bruteforce(client, hours, max_pages):
+    events, truncated = search_log(client, _BRUTEFORCE_FILTER, hours, max_pages)
+    analysis = analyse_bruteforce(events)
+    analysis["window_hours"] = hours
+    analysis["truncated"] = truncated
+    analysis["filter"] = _BRUTEFORCE_FILTER
+    return envelope("ok", data=analysis)
+
+
+def clean_org(value):
+    """Accept a pasted URL, including the address of the admin console."""
+    host = re.sub(r"^https?://", "", value.strip()).split("/")[0].lower()
+    return re.sub(r"-admin(\.okta(?:preview|-emea|-gov)?\.com)$", r"\1", host)
+
+
+# Seconds between two reads of the same data. Every value can be changed in the
+# agent rule.
+INTERVALS = {
+    "agents": 300,
+    "lockouts": 300,
+    "threats": 600,
+    "bruteforce": 600,
+    "events": 1800,
+    "accounts": 3600,
+    "hooks": 3600,
+    "streams": 3600,
+    "tokens": 86400,
+    "domains": 86400,
+    "idpkeys": 86400,
+    "posture": 86400,
+    "appkeys": 86400,
+}
+MIN_INTERVAL = 60
+
+
+def interval_option(value):
+    name, _sep, seconds = value.partition("=")
+    if name not in INTERVALS:
+        raise argparse.ArgumentTypeError(f"unknown interval {name!r}")
+    try:
+        return name, max(MIN_INTERVAL, int(float(seconds)))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"no number of seconds in {value!r}") from None
+
+
+def run(args, token):
+    org = clean_org(args.org)
+    client = OktaClient(org, token, timeout=args.timeout,
+                        verify=not args.no_cert_check)
+    cache = Cache(org, enabled=not args.no_cache)
+    wanted = {s.strip() for s in args.sections.split(",") if s.strip()}
+    intervals = {**INTERVALS, **dict(args.interval)}
+    # Reading the log less often than the search looks back would leave gaps.
+    for name, hours in (("threats", args.event_window_hours),
+                        ("events", args.event_window_hours),
+                        ("bruteforce", args.bruteforce_window_hours)):
+        intervals[name] = min(intervals[name], hours * 3600)
+
+    def enabled(name):
+        return not wanted or name in wanted
+
+    if enabled("agents"):
+        interval = intervals["agents"]
+        payload, stamp = cache.fetch(
+            "okta_agents", interval, partial(collect_agent_data, client))
+        # If the collector failed as a whole, both sections carry the error
+        # rather than one of them going missing.
+        emit("okta_agent_pools", payload.get("pools", payload), (stamp, interval))
+        emit("okta_agents", dict(payload.get("agents", payload), read=stamp),
+             (stamp, interval))
+
+    pages, sample = args.max_pages, args.account_sample
+    # Selection in the rule, interval, section, collector and its arguments.
+    for selected, name, section, collector, extra in (
+        ("tokens", "tokens", "okta_api_tokens", collect_api_tokens, ()),
+        ("domains", "domains", "okta_domains", collect_domains, ()),
+        ("idpkeys", "idpkeys", "okta_idp_keys", collect_idp_keys, ()),
+        ("hooks", "hooks", "okta_event_hooks", collect_event_hooks, ()),
+        ("streams", "streams", "okta_log_streams", collect_log_streams, ()),
+        ("posture", "posture", "okta_posture", collect_posture, ()),
+        ("accounts", "lockouts", "okta_lockouts", collect_accounts,
+         (LOCKED_STATUS, pages, sample)),
+        ("accounts", "accounts", "okta_accounts", collect_accounts,
+         (OTHER_STATUSES, pages, sample)),
+        ("events", "threats", "okta_threats", collect_threats,
+         (args.event_window_hours, pages)),
+        ("events", "events", "okta_events", collect_events,
+         (args.event_window_hours, pages, args.extra_event_filter or None)),
+        # A shorter window than the other log searches: an attack in progress
+        # has to stand out, and 24 hours of failures would hide it.
+        ("bruteforce", "bruteforce", "okta_bruteforce", collect_bruteforce,
+         (args.bruteforce_window_hours, pages)),
+    ):
+        if enabled(selected):
+            payload, stamp = cache.fetch(
+                section, intervals[name], partial(collector, client), *extra)
+            emit(section, payload, cached=(stamp, intervals[name]))
+
+    if enabled("appkeys"):
+        emit("okta_app_keys", guarded(collect_app_keys, client, cache,
+                                      args.max_saml_apps, intervals["appkeys"]))
+
+    emit("okta_ratelimit", envelope("ok", data=cache.usage(client)))
+
+
+def main():
+    p = argparse.ArgumentParser("agent_okta_health")
+    p.add_argument("--org", required=True, help="Okta org host, e.g. acme.okta.com")
+    p.add_argument("--secret-id", help="API token password store reference in the "
+                                       "form <id>:<store file>. Resolved inside "
+                                       "this process so it never reaches argv.")
+    p.add_argument("--token", help="API token in plain text. Manual runs only, "
+                                   "and OKTA_TOKEN in the environment is safer.")
+    p.add_argument("--timeout", type=int, default=30)
+    p.add_argument("--no-cert-check", action="store_true")
+    p.add_argument("--no-cache", action="store_true",
+                   help="Read everything from Okta now")
+    p.add_argument("--event-window-hours", type=int, default=24)
+    p.add_argument("--max-pages", type=int, default=5,
+                   help="Page cap per collection, bounds the rate limit cost")
+    p.add_argument("--max-saml-apps", type=int, default=200)
+    p.add_argument("--account-sample", type=int, default=25,
+                   help="Account logins listed in service details")
+    p.add_argument("--bruteforce-window-hours", type=int, default=1,
+                   help="Lookback for the brute force and spray analysis")
+    p.add_argument("--extra-event-filter", default="",
+                   help="Optional additional SCIM filter, counted as its own "
+                        "service alongside the built-in security queries")
+    p.add_argument("--interval", action="append", default=[], type=interval_option,
+                   metavar="NAME=SECONDS",
+                   help="Seconds between two reads, can be repeated. Names: "
+                        + ", ".join(INTERVALS))
+    p.add_argument("--sections", default="",
+                   help="Comma separated subset of sections to collect")
+    args = p.parse_args()
+
+    token = pick_secret(args.token or os.environ.get("OKTA_TOKEN"), args.secret_id)
+    if not token:
+        sys.stderr.write("No API token supplied, use --secret-id or OKTA_TOKEN\n")
+        return 2
+    try:
+        run(args, token.strip())
+    except OktaFatal as e:
+        # Exit with an error so Checkmk reports one clear problem on the host
+        # instead of a wall of UNKNOWN services.
+        sys.stderr.write(f"{e}\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

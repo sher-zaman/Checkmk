@@ -1,0 +1,16 @@
+title: Okta: Agent Pool
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Monitors an Okta agent pool as a whole. Reports the pool operational status
+ reported by Okta, the number of agents in the pool, and the counts of
+ disrupted and inactive agents.
+
+ A pool containing no agents is reported as WARN, because a directory pool
+ with no agents cannot service authentication or import requests.
+item:
+ The literal string {Agent pool} followed by the pool name.
+discovery:
+ One service per agent pool.

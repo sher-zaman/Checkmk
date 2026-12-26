@@ -1,0 +1,13 @@
+title: Okta: Log Stream
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Monitors a System Log stream delivering events to an external platform such
+ as AWS EventBridge or Splunk Cloud. An inactive stream stops delivering
+ events downstream and is reported as WARN by default.
+item:
+ The literal string {Log stream} followed by the stream name.
+discovery:
+ One service per configured log stream.

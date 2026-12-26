@@ -1,0 +1,17 @@
+title: Okta: Application Signing Keys
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Monitors the certificate each SAML application currently signs with. Reports
+ the number of applications checked, any that could not be read, any that sign
+ with an expired certificate, and the time until the soonest expiry. Old keys
+ left over from a rotation are ignored.
+
+ Signing keys cost one API call per application, so they are read a few at a
+ time and remembered, by default for 24 hours. Until all have been read, the
+ service shows how many are done. The number of applications can be limited in
+ the agent rule.
+discovery:
+ One service per tenant.

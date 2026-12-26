@@ -1,0 +1,22 @@
+title: Okta: Suspicious Activity
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Brings together everything in the Okta System Log that asks for a person to
+ take a look. Each part has its own count, graph line and rule setting, and
+ lists its latest events with time, account and address in the details:
+
+ ThreatInsight detections: CRIT when an attack on the tenant is detected, WARN
+ for a breached password. Other detections are only counted. The service says
+ so when ThreatInsight is switched off, because Okta then raises none.
+
+ Identity risk detections: CRIT at high risk, WARN at medium risk. They need
+ Okta Identity Threat Protection.
+
+ High risk sign-ins: WARN from the first one.
+
+ User reports of suspicious activity: WARN from the first one.
+discovery:
+ One service per tenant.

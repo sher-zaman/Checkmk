@@ -1,0 +1,16 @@
+title: Okta: Provisioning Failures
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Reports accounts and passwords that Okta could not create, update or remove in
+ an application. The details name the application, the operation and the
+ account.
+
+ The service is WARN from the first failure unless a rule sets other levels.
+ Known failures can be ignored by rule, for one application, one account, or
+ one account in one application. Ignored failures do not count towards the
+ levels and stay visible in the details.
+discovery:
+ One service per tenant.

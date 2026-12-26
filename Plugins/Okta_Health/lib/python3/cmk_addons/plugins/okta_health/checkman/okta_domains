@@ -1,0 +1,13 @@
+title: Okta: Custom Domain Certificate
+agents: okta_health
+catalog: app/okta
+license: GPL-2.0-only
+distribution: check_mk
+description:
+ Monitors a custom domain configured on the tenant. Reports the domain
+ validation status, the certificate source, and the time remaining until the
+ public certificate expires. The tenant's own Okta address is left out.
+item:
+ The literal string {Domain} followed by the domain name.
+discovery:
+ One service per custom domain.
