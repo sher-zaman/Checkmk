@@ -159,7 +159,9 @@ Service details name accounts and source addresses. Consider who can see the hos
 
 ## Validated
 
-Validated against Okta Identity Engine with Active Directory agents 3.24 and SAML applications. Custom domains, identity providers, event hooks and log streams are validated against the documented API schema rather than a live configuration.
+Validated in multiple production Okta tenants, with and without Active Directory agents, with ThreatInsight on and off, and with SAML applications. Active Directory agent version 3.24.
+
+Custom domains, identity providers, event hooks and log streams are implemented from the Okta API documentation.
 
 ## Version history
 
